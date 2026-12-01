@@ -30,8 +30,8 @@ jobs:
                   applicationId = "dev.glasstiles.qsfix"
                   minSdk = 29
                   targetSdk = 35
-                  versionCode = 3
-                  versionName = "1.2.0"
+                  versionCode = 4
+                  versionName = "1.2.1"
               }
 
               buildTypes {
@@ -93,7 +93,7 @@ jobs:
               static final int CARD = 2;
 
               // Intensidade da borda (alpha 0x00-0xFF): canto superior, meio e canto inferior.
-              private static final int[] RIM_COLORS = {0xBFFFFFFF, 0x33FFFFFF, 0x7AFFFFFF};
+              private static final int[] RIM_COLORS = {0x99FFFFFF, 0x1AFFFFFF, 0x59FFFFFF};
               // Arredondamento do player e do grupo de Wi-Fi, em dp.
               private static final float CARD_RADIUS_DP = 24f;
               private final Drawable base;
