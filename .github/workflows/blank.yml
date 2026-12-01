@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 15
+          java-version: 17
 
       - name: Criar o projeto GlassTiles Fix
         run: |
@@ -30,8 +30,8 @@ jobs:
                   applicationId = "dev.glasstiles.qsfix"
                   minSdk = 29
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0.0"
+                  versionCode = 2
+                  versionName = "1.1.0"
               }
 
               buildTypes {
@@ -82,29 +82,49 @@ jobs:
 
               private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint shade = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final RectF rect = new RectF();
+              private final RectF inner = new RectF();
+              private final float density;
+              private final boolean slider;
               private final Drawable base;
               private final float strokeWidth;
 
-              GlassRimDrawable(Drawable base, float density) {
+              // Recuo (em dp) acima e abaixo da borda nos blocos largos (Wi-Fi, dados, Bluetooth).
+              // Quanto maior, menor a borda e maior o espaco entre eles.
+              private static final float WIDE_INSET_Y_DP = 4f;
+              // Arredondamento dos sliders, como fracao da largura.
+              private static final float SLIDER_RADIUS = 0.33f;
+
+              GlassRimDrawable(Drawable base, float density, boolean slider) {
                   this.base = base;
+                  this.density = density;
+                  this.slider = slider;
                   this.strokeWidth = Math.max(1f, density);
                   stroke.setStyle(Paint.Style.STROKE);
                   stroke.setStrokeWidth(strokeWidth);
                   sheen.setStyle(Paint.Style.FILL);
+                  shade.setStyle(Paint.Style.STROKE);
+                  shade.setStrokeWidth(strokeWidth);
+                  shade.setColor(0x33000000);
               }
 
               @Override
               protected void onBoundsChange(Rect b) {
                   float half = strokeWidth / 2f;
-                  rect.set(b.left + half, b.top + half, b.right - half, b.bottom - half);
+                  boolean wide = !slider && b.width() > b.height() * 1.6f;
+                  float insetY = wide ? WIDE_INSET_Y_DP * density : 0f;
+                  rect.set(b.left + half, b.top + insetY + half,
+                          b.right - half, b.bottom - insetY - half);
+                  inner.set(rect);
+                  inner.inset(strokeWidth, strokeWidth);
                   stroke.setShader(new LinearGradient(
-                          b.left, b.top, b.right, b.bottom,
+                          rect.left, rect.top, rect.right, rect.bottom,
                           new int[]{0x99FFFFFF, 0x1AFFFFFF, 0x59FFFFFF},
                           new float[]{0f, 0.5f, 1f},
                           Shader.TileMode.CLAMP));
                   sheen.setShader(new LinearGradient(
-                          0f, b.top, 0f, b.top + b.height() * 0.55f,
+                          0f, rect.top, 0f, rect.top + rect.height() * 0.55f,
                           0x26FFFFFF, 0x00FFFFFF,
                           Shader.TileMode.CLAMP));
               }
@@ -117,10 +137,18 @@ jobs:
                   float r = radius();
                   canvas.drawRoundRect(rect, r, r, sheen);
                   canvas.drawRoundRect(rect, r, r, stroke);
+                  if (slider) {
+                      // linha escura interna: mantem a borda visivel sobre o preenchimento claro
+                      float ri = Math.max(0f, r - strokeWidth);
+                      canvas.drawRoundRect(inner, ri, ri, shade);
+                  }
               }
 
               private float radius() {
                   float max = Math.min(rect.width(), rect.height()) / 2f;
+                  if (slider) {
+                      return Math.min(rect.width() * SLIDER_RADIUS, max);
+                  }
                   float r = -1f;
                   if (base instanceof GradientDrawable) {
                       r = ((GradientDrawable) base).getCornerRadius();
@@ -135,12 +163,14 @@ jobs:
               public void setAlpha(int alpha) {
                   stroke.setAlpha(alpha);
                   sheen.setAlpha(alpha);
+                  shade.setAlpha(alpha * 0x33 / 255);
               }
 
               @Override
               public void setColorFilter(ColorFilter colorFilter) {
                   stroke.setColorFilter(colorFilter);
                   sheen.setColorFilter(colorFilter);
+                  shade.setColorFilter(colorFilter);
               }
 
               @Override
@@ -192,7 +222,7 @@ jobs:
                       tile.invalidate();
                   } else if (fg == null) {
                       float density = tile.getResources().getDisplayMetrics().density;
-                      tile.setForeground(new GlassRimDrawable(base, density));
+                      tile.setForeground(new GlassRimDrawable(base, density, false));
                   }
               }
 
@@ -207,6 +237,117 @@ jobs:
                       }
                   }
                   throw new NoSuchFieldException(name);
+              }
+          }
+          EOF_GT
+          mkdir -p 'app/src/main/java/dev/glasstiles/qsfix'
+          cat > 'app/src/main/java/dev/glasstiles/qsfix/SliderStyle.java' <<'EOF_GT'
+          package dev.glasstiles.qsfix;
+
+          import android.view.View;
+          import android.view.ViewGroup;
+
+          import java.util.Locale;
+          import java.util.WeakHashMap;
+          import java.util.function.Consumer;
+
+          /** Procura os sliders verticais (volume e brilho) no painel e coloca a borda de vidro. */
+          final class SliderStyle {
+
+              private static final long SCAN_DELAY_MS = 250;
+
+              // true enquanto ha uma varredura agendada para aquela janela
+              private static final WeakHashMap<View, Boolean> roots = new WeakHashMap<>();
+
+              private SliderStyle() {
+              }
+
+              static void watch(View anyView, Consumer<String> logger) {
+                  if (!anyView.isAttachedToWindow()) {
+                      return;
+                  }
+                  View root = anyView.getRootView();
+                  if (!roots.containsKey(root)) {
+                      roots.put(root, false);
+                      root.getViewTreeObserver().addOnGlobalLayoutListener(
+                              () -> schedule(root, logger));
+                  }
+                  schedule(root, logger);
+              }
+
+              private static void schedule(View root, Consumer<String> logger) {
+                  if (Boolean.TRUE.equals(roots.get(root))) {
+                      return;
+                  }
+                  roots.put(root, true);
+                  root.postDelayed(() -> {
+                      roots.put(root, false);
+                      try {
+                          scan(root, logger);
+                      } catch (Throwable t) {
+                          logger.accept("slider scan failed: " + t);
+                      }
+                  }, SCAN_DELAY_MS);
+              }
+
+              private static void scan(View view, Consumer<String> logger) {
+                  if (view.getVisibility() != View.VISIBLE) {
+                      return;
+                  }
+                  if (hasSliderShape(view) && looksLikeSlider(view, 0)) {
+                      if (view.getForeground() == null) {
+                          float density = view.getResources().getDisplayMetrics().density;
+                          view.setForeground(new GlassRimDrawable(null, density, true));
+                          logger.accept("slider: " + view.getClass().getName()
+                                  + " " + view.getWidth() + "x" + view.getHeight());
+                      }
+                      return;
+                  }
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          scan(group.getChildAt(i), logger);
+                      }
+                  }
+              }
+
+              /** Alto e estreito: cerca de 70 x 195 dp no painel da Motorola. */
+              private static boolean hasSliderShape(View view) {
+                  float density = view.getResources().getDisplayMetrics().density;
+                  float w = view.getWidth() / density;
+                  float h = view.getHeight() / density;
+                  return w >= 45f && w <= 110f && h >= 130f && h <= 300f
+                          && h >= w * 2f && h <= w * 4.5f;
+              }
+
+              private static boolean looksLikeSlider(View view, int depth) {
+                  if (matches(view.getClass().getName())) {
+                      return true;
+                  }
+                  if (view.getId() != View.NO_ID) {
+                      try {
+                          if (matches(view.getResources().getResourceEntryName(view.getId()))) {
+                              return true;
+                          }
+                      } catch (RuntimeException ignored) {
+                          // id sem nome de recurso
+                      }
+                  }
+                  if (depth < 3 && view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          if (looksLikeSlider(group.getChildAt(i), depth + 1)) {
+                              return true;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              private static boolean matches(String name) {
+                  String n = name.toLowerCase(Locale.ROOT);
+                  return n.contains("slider") || n.contains("seekbar") || n.contains("seek_bar")
+                          || n.contains("volume") || n.contains("bright");
               }
           }
           EOF_GT
@@ -268,6 +409,8 @@ jobs:
                       if (self instanceof View) {
                           try {
                               GlassStyle.apply((View) self);
+                              SliderStyle.watch((View) self,
+                                      msg -> log(Log.INFO, TAG, msg));
                           } catch (Throwable t) {
                               if (!errorLogged) {
                                   errorLogged = true;
