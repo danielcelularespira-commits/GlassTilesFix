@@ -30,8 +30,8 @@ jobs:
                   applicationId = "dev.glasstiles.qsfix"
                   minSdk = 29
                   targetSdk = 35
-                  versionCode = 2
-                  versionName = "1.1.0"
+                  versionCode = 3
+                  versionName = "1.2.0"
               }
 
               buildTypes {
@@ -86,20 +86,29 @@ jobs:
               private final RectF rect = new RectF();
               private final RectF inner = new RectF();
               private final float density;
-              private final boolean slider;
+              private final int kind;
+
+              static final int TILE = 0;
+              static final int SLIDER = 1;
+              static final int CARD = 2;
+
+              // Intensidade da borda (alpha 0x00-0xFF): canto superior, meio e canto inferior.
+              private static final int[] RIM_COLORS = {0xBFFFFFFF, 0x33FFFFFF, 0x7AFFFFFF};
+              // Arredondamento do player e do grupo de Wi-Fi, em dp.
+              private static final float CARD_RADIUS_DP = 24f;
               private final Drawable base;
               private final float strokeWidth;
 
               // Recuo (em dp) acima e abaixo da borda nos blocos largos (Wi-Fi, dados, Bluetooth).
               // Quanto maior, menor a borda e maior o espaco entre eles.
-              private static final float WIDE_INSET_Y_DP = 4f;
+              private static final float WIDE_INSET_Y_DP = 5f;
               // Arredondamento dos sliders, como fracao da largura.
               private static final float SLIDER_RADIUS = 0.33f;
 
-              GlassRimDrawable(Drawable base, float density, boolean slider) {
+              GlassRimDrawable(Drawable base, float density, int kind) {
                   this.base = base;
                   this.density = density;
-                  this.slider = slider;
+                  this.kind = kind;
                   this.strokeWidth = Math.max(1f, density);
                   stroke.setStyle(Paint.Style.STROKE);
                   stroke.setStrokeWidth(strokeWidth);
@@ -112,7 +121,7 @@ jobs:
               @Override
               protected void onBoundsChange(Rect b) {
                   float half = strokeWidth / 2f;
-                  boolean wide = !slider && b.width() > b.height() * 1.6f;
+                  boolean wide = kind == TILE && b.width() > b.height() * 1.6f;
                   float insetY = wide ? WIDE_INSET_Y_DP * density : 0f;
                   rect.set(b.left + half, b.top + insetY + half,
                           b.right - half, b.bottom - insetY - half);
@@ -120,7 +129,7 @@ jobs:
                   inner.inset(strokeWidth, strokeWidth);
                   stroke.setShader(new LinearGradient(
                           rect.left, rect.top, rect.right, rect.bottom,
-                          new int[]{0x99FFFFFF, 0x1AFFFFFF, 0x59FFFFFF},
+                          RIM_COLORS,
                           new float[]{0f, 0.5f, 1f},
                           Shader.TileMode.CLAMP));
                   sheen.setShader(new LinearGradient(
@@ -135,9 +144,11 @@ jobs:
                       return;
                   }
                   float r = radius();
-                  canvas.drawRoundRect(rect, r, r, sheen);
+                  if (kind != CARD) {
+                      canvas.drawRoundRect(rect, r, r, sheen);
+                  }
                   canvas.drawRoundRect(rect, r, r, stroke);
-                  if (slider) {
+                  if (kind == SLIDER) {
                       // linha escura interna: mantem a borda visivel sobre o preenchimento claro
                       float ri = Math.max(0f, r - strokeWidth);
                       canvas.drawRoundRect(inner, ri, ri, shade);
@@ -146,8 +157,11 @@ jobs:
 
               private float radius() {
                   float max = Math.min(rect.width(), rect.height()) / 2f;
-                  if (slider) {
+                  if (kind == SLIDER) {
                       return Math.min(rect.width() * SLIDER_RADIUS, max);
+                  }
+                  if (kind == CARD) {
+                      return Math.min(CARD_RADIUS_DP * density, max);
                   }
                   float r = -1f;
                   if (base instanceof GradientDrawable) {
@@ -222,7 +236,7 @@ jobs:
                       tile.invalidate();
                   } else if (fg == null) {
                       float density = tile.getResources().getDisplayMetrics().density;
-                      tile.setForeground(new GlassRimDrawable(base, density, false));
+                      tile.setForeground(new GlassRimDrawable(base, density, GlassRimDrawable.TILE));
                   }
               }
 
@@ -251,7 +265,7 @@ jobs:
           import java.util.WeakHashMap;
           import java.util.function.Consumer;
 
-          /** Procura os sliders verticais (volume e brilho) no painel e coloca a borda de vidro. */
+          /** Procura sliders, player de midia e grupo de Wi-Fi no painel e coloca a borda de vidro. */
           final class SliderStyle {
 
               private static final long SCAN_DELAY_MS = 250;
@@ -297,10 +311,18 @@ jobs:
                   if (hasSliderShape(view) && looksLikeSlider(view, 0)) {
                       if (view.getForeground() == null) {
                           float density = view.getResources().getDisplayMetrics().density;
-                          view.setForeground(new GlassRimDrawable(null, density, true));
+                          view.setForeground(new GlassRimDrawable(null, density, GlassRimDrawable.SLIDER));
                           logger.accept("slider: " + view.getClass().getName()
                                   + " " + view.getWidth() + "x" + view.getHeight());
                       }
+                      return;
+                  }
+                  if (isTileGroup(view)) {
+                      addCard(view, "grupo", logger);
+                      return; // evita borda dupla em um view interno de tamanho parecido
+                  } else if (hasMediaShape(view) && looksLikeMedia(view, 0)) {
+                      View card = findPainted(view);
+                      addCard(card != null ? card : view, "midia", logger);
                       return;
                   }
                   if (view instanceof ViewGroup) {
@@ -309,6 +331,95 @@ jobs:
                           scan(group.getChildAt(i), logger);
                       }
                   }
+              }
+
+              private static void addCard(View view, String what, Consumer<String> logger) {
+                  if (view.getForeground() == null) {
+                      float density = view.getResources().getDisplayMetrics().density;
+                      view.setForeground(new GlassRimDrawable(null, density, GlassRimDrawable.CARD));
+                      logger.accept(what + ": " + view.getClass().getName()
+                              + " " + view.getWidth() + "x" + view.getHeight());
+                  }
+              }
+
+              /** Bloco de cerca de 165 x 195 dp que contem os tiles largos. */
+              private static boolean isTileGroup(View view) {
+                  float density = view.getResources().getDisplayMetrics().density;
+                  float w = view.getWidth() / density;
+                  float h = view.getHeight() / density;
+                  return w >= 130f && w <= 230f && h >= 140f && h <= 260f
+                          && countWideTiles(view) >= 2;
+              }
+
+              private static int countWideTiles(View view) {
+                  if (view.getForeground() instanceof GlassRimDrawable
+                          && view.getWidth() > view.getHeight() * 1.6f) {
+                      return 1;
+                  }
+                  int count = 0;
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          count += countWideTiles(group.getChildAt(i));
+                      }
+                  }
+                  return count;
+              }
+
+              /** Largo e baixo: cerca de 350 x 85 dp. */
+              private static boolean hasMediaShape(View view) {
+                  float density = view.getResources().getDisplayMetrics().density;
+                  float w = view.getWidth() / density;
+                  float h = view.getHeight() / density;
+                  return w >= 280f && w <= 600f && h >= 65f && h <= 200f && w >= h * 1.8f;
+              }
+
+              private static boolean looksLikeMedia(View view, int depth) {
+                  if (isMediaName(view.getClass().getName())) {
+                      return true;
+                  }
+                  if (view.getId() != View.NO_ID) {
+                      try {
+                          if (isMediaName(view.getResources().getResourceEntryName(view.getId()))) {
+                              return true;
+                          }
+                      } catch (RuntimeException ignored) {
+                          // id sem nome de recurso
+                      }
+                  }
+                  if (depth < 4 && view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          if (looksLikeMedia(group.getChildAt(i), depth + 1)) {
+                              return true;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              private static boolean isMediaName(String name) {
+                  return name.toLowerCase(Locale.ROOT).contains("media");
+              }
+
+              /** O primeiro view com fundo proprio e formato de player e o card visivel. */
+              private static View findPainted(View view) {
+                  if (view.getVisibility() != View.VISIBLE) {
+                      return null;
+                  }
+                  if (hasMediaShape(view) && view.getBackground() != null) {
+                      return view;
+                  }
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          View found = findPainted(group.getChildAt(i));
+                          if (found != null) {
+                              return found;
+                          }
+                      }
+                  }
+                  return null;
               }
 
               /** Alto e estreito: cerca de 70 x 195 dp no painel da Motorola. */
