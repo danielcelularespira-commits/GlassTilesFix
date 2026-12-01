@@ -1,1 +1,345 @@
+name: Build APK
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Criar o projeto GlassTiles Fix
+        run: |
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'EOF_GT'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "dev.glasstiles.qsfix"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "dev.glasstiles.qsfix"
+                  minSdk = 29
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              compileOnly("io.github.libxposed:api:102.0.0")
+          }
+          EOF_GT
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_GT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:description="@string/module_description"
+                  android:label="@string/app_name" />
+
+          </manifest>
+          EOF_GT
+          mkdir -p 'app/src/main/java/dev/glasstiles/qsfix'
+          cat > 'app/src/main/java/dev/glasstiles/qsfix/GlassRimDrawable.java' <<'EOF_GT'
+          package dev.glasstiles.qsfix;
+
+          import android.graphics.Canvas;
+          import android.graphics.ColorFilter;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
+          import android.graphics.Rect;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+
+          /** Borda clara em degrade + brilho suave no topo, desenhados sobre o tile. */
+          final class GlassRimDrawable extends Drawable {
+
+              private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final RectF rect = new RectF();
+              private final Drawable base;
+              private final float strokeWidth;
+
+              GlassRimDrawable(Drawable base, float density) {
+                  this.base = base;
+                  this.strokeWidth = Math.max(1f, density);
+                  stroke.setStyle(Paint.Style.STROKE);
+                  stroke.setStrokeWidth(strokeWidth);
+                  sheen.setStyle(Paint.Style.FILL);
+              }
+
+              @Override
+              protected void onBoundsChange(Rect b) {
+                  float half = strokeWidth / 2f;
+                  rect.set(b.left + half, b.top + half, b.right - half, b.bottom - half);
+                  stroke.setShader(new LinearGradient(
+                          b.left, b.top, b.right, b.bottom,
+                          new int[]{0x99FFFFFF, 0x1AFFFFFF, 0x59FFFFFF},
+                          new float[]{0f, 0.5f, 1f},
+                          Shader.TileMode.CLAMP));
+                  sheen.setShader(new LinearGradient(
+                          0f, b.top, 0f, b.top + b.height() * 0.55f,
+                          0x26FFFFFF, 0x00FFFFFF,
+                          Shader.TileMode.CLAMP));
+              }
+
+              @Override
+              public void draw(Canvas canvas) {
+                  if (rect.isEmpty()) {
+                      return;
+                  }
+                  float r = radius();
+                  canvas.drawRoundRect(rect, r, r, sheen);
+                  canvas.drawRoundRect(rect, r, r, stroke);
+              }
+
+              private float radius() {
+                  float max = Math.min(rect.width(), rect.height()) / 2f;
+                  float r = -1f;
+                  if (base instanceof GradientDrawable) {
+                      r = ((GradientDrawable) base).getCornerRadius();
+                  }
+                  if (r <= 0f) {
+                      r = max * 0.75f;
+                  }
+                  return Math.min(r, max);
+              }
+
+              @Override
+              public void setAlpha(int alpha) {
+                  stroke.setAlpha(alpha);
+                  sheen.setAlpha(alpha);
+              }
+
+              @Override
+              public void setColorFilter(ColorFilter colorFilter) {
+                  stroke.setColorFilter(colorFilter);
+                  sheen.setColorFilter(colorFilter);
+              }
+
+              @Override
+              public int getOpacity() {
+                  return PixelFormat.TRANSLUCENT;
+              }
+          }
+          EOF_GT
+          mkdir -p 'app/src/main/java/dev/glasstiles/qsfix'
+          cat > 'app/src/main/java/dev/glasstiles/qsfix/GlassStyle.java' <<'EOF_GT'
+          package dev.glasstiles.qsfix;
+
+          import android.graphics.drawable.Drawable;
+          import android.view.View;
+
+          import java.lang.reflect.Field;
+
+          /** Ajusta o fundo do tile (transparencia) e coloca a borda/brilho de vidro por cima. */
+          final class GlassStyle {
+
+              // Valores de alpha (0-255) do fundo do tile. Ajuste a gosto.
+              static final int ALPHA_ACTIVE = 175;
+              static final int ALPHA_INACTIVE = 100;
+              static final int ALPHA_UNAVAILABLE = 70;
+
+              private static final int STATE_ACTIVE = 2;
+              private static final int STATE_INACTIVE = 1;
+
+              private static Field baseField;
+              private static Field stateField;
+
+              private GlassStyle() {
+              }
+
+              static void apply(View tile) throws Exception {
+                  if (baseField == null) {
+                      baseField = findField(tile.getClass(), "backgroundBaseDrawable");
+                      stateField = findField(tile.getClass(), "lastState");
+                  }
+                  Drawable base = (Drawable) baseField.get(tile);
+                  if (base != null) {
+                      int state = stateField.getInt(tile);
+                      int alpha = state == STATE_ACTIVE ? ALPHA_ACTIVE
+                              : state == STATE_INACTIVE ? ALPHA_INACTIVE : ALPHA_UNAVAILABLE;
+                      base.setAlpha(alpha);
+                  }
+                  Drawable fg = tile.getForeground();
+                  if (fg instanceof GlassRimDrawable) {
+                      tile.invalidate();
+                  } else if (fg == null) {
+                      float density = tile.getResources().getDisplayMetrics().density;
+                      tile.setForeground(new GlassRimDrawable(base, density));
+                  }
+              }
+
+              private static Field findField(Class<?> cls, String name) throws NoSuchFieldException {
+                  for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+                      try {
+                          Field f = c.getDeclaredField(name);
+                          f.setAccessible(true);
+                          return f;
+                      } catch (NoSuchFieldException ignored) {
+                          // sobe na hierarquia
+                      }
+                  }
+                  throw new NoSuchFieldException(name);
+              }
+          }
+          EOF_GT
+          mkdir -p 'app/src/main/java/dev/glasstiles/qsfix'
+          cat > 'app/src/main/java/dev/glasstiles/qsfix/GlassTilesModule.java' <<'EOF_GT'
+          package dev.glasstiles.qsfix;
+
+          import android.util.Log;
+          import android.view.View;
+
+          import java.lang.reflect.Method;
+
+          import io.github.libxposed.api.XposedModule;
+
+          /**
+           * Aplica um visual de vidro nos tiles do Quick Settings do SystemUI (View classica,
+           * QSTileViewImpl), que o GlassLayer nao cobre no Android 15 da Motorola.
+           */
+          public class GlassTilesModule extends XposedModule {
+
+              private static final String TAG = "GlassTiles";
+              private static final String SYSTEMUI = "com.android.systemui";
+              private static final String TILE_VIEW = "com.android.systemui.qs.tileimpl.QSTileViewImpl";
+
+              private boolean errorLogged = false;
+
+              @Override
+              public void onPackageReady(PackageReadyParam param) {
+                  if (!SYSTEMUI.equals(param.getPackageName())) {
+                      return;
+                  }
+                  try {
+                      Class<?> tile = param.getClassLoader().loadClass(TILE_VIEW);
+                      int hooks = 0;
+                      hooks += hookAfter(tile, "onAttachedToWindow");
+                      hooks += hookAfter(tile, "handleStateChanged");
+                      hooks += hookAfter(tile, "changeCornerRadius");
+                      log(Log.INFO, TAG, "QSTileViewImpl: " + hooks + " hooks");
+                  } catch (Throwable t) {
+                      log(Log.ERROR, TAG, "QSTileViewImpl not found: " + t);
+                  }
+              }
+
+              private int hookAfter(Class<?> cls, String name) {
+                  Method target = null;
+                  for (Method m : cls.getDeclaredMethods()) {
+                      if (m.getName().equals(name)) {
+                          target = m;
+                          break;
+                      }
+                  }
+                  if (target == null) {
+                      log(Log.WARN, TAG, "method not found: " + name);
+                      return 0;
+                  }
+                  hook(target).intercept(chain -> {
+                      Object result = chain.proceed();
+                      Object self = chain.getThisObject();
+                      if (self instanceof View) {
+                          try {
+                              GlassStyle.apply((View) self);
+                          } catch (Throwable t) {
+                              if (!errorLogged) {
+                                  errorLogged = true;
+                                  log(Log.ERROR, TAG, "apply failed: " + t);
+                              }
+                          }
+                      }
+                      return result;
+                  });
+                  return 1;
+              }
+          }
+          EOF_GT
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'EOF_GT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">GlassTiles Fix</string>
+              <string name="module_description">Efeito de vidro nos tiles do Quick Settings (SystemUI do Android 15 / Motorola). Complementa o GlassLayer.</string>
+          </resources>
+          EOF_GT
+          mkdir -p 'app/src/main/resources/META-INF/xposed'
+          cat > 'app/src/main/resources/META-INF/xposed/java_init.list' <<'EOF_GT'
+          dev.glasstiles.qsfix.GlassTilesModule
+          EOF_GT
+          mkdir -p 'app/src/main/resources/META-INF/xposed'
+          cat > 'app/src/main/resources/META-INF/xposed/module.prop' <<'EOF_GT'
+          minApiVersion=101
+          targetApiVersion=102
+          staticScope=true
+          EOF_GT
+          mkdir -p 'app/src/main/resources/META-INF/xposed'
+          cat > 'app/src/main/resources/META-INF/xposed/scope.list' <<'EOF_GT'
+          com.android.systemui
+          EOF_GT
+          cat > 'build.gradle.kts' <<'EOF_GT'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+          }
+          EOF_GT
+          cat > 'gradle.properties' <<'EOF_GT'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          EOF_GT
+          cat > 'settings.gradle.kts' <<'EOF_GT'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GlassTilesFix"
+          include(":app")
+          EOF_GT
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Compilar APK
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassTilesFix-APK
+          path: app/build/outputs/apk/debug/*.apk
